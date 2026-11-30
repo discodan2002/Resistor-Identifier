@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Camera Resistor Scanner</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #121212; color: #f5f5f5; display: flex; flex-direction: column; align-items: center; margin: 0; padding: 16px; }
+    .viewer { position: relative; width: 100%; max-width: 480px; border-radius: 12px; overflow: hidden; background: #000; }
+    video { width: 100%; display: block; }
+    .guide { position: absolute; top: 50%; left: 15%; width: 70%; height: 36px; transform: translateY(-50%); border: 2px dashed #00e676; box-sizing: border-box; pointer-events: none; }
+    .guide::after { content: ""; position: absolute; top: 50%; left: 0; right: 0; height: 2px; background: rgba(255, 82, 82, 0.8); }
+    .panel { width: 100%; max-width: 480px; background: #1e1e1e; padding: 16px; border-radius: 12px; margin-top: 16px; box-sizing: border-box; }
+    .value { font-size: 2rem; font-weight: bold; color: #00e676; margin: 8px 0; }
+    .bands { display: flex; gap: 8px; margin-top: 8px; }
+    .band-chip { padding: 6px 10px; border-radius: 6px; background: #333; font-size: 0.85rem; text-transform: uppercase; }
+    button { background: #00e676; color: #000; border: none; padding: 10px 16px; border-radius: 8px; font-weight: bold; cursor: pointer; margin-top: 12px; }
+  </style>
+</head>
+<body>
+
+  <h2>Resistor Camera Scanner</h2>
+  <div class="viewer">
+    <video id="video" autoplay playsinline></video>
+    <div class="guide"></div>
+  </div>
+
+  <div class="panel">
+    <div>Align the resistor horizontally inside the green box:</div>
+    <div class="value" id="resistance">-- Ω</div>
+    <div class="bands" id="bands"></div>
+    <button id="flipBtn">Reverse Band Order</button>
+  </div>
+
+  <canvas id="canvas" style="display:none;"></canvas>
+
+  <script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const resistanceEl = document.getElementById('resistance');
+    const bandsEl = document.getElementById('bands');
+    let reversed = false;
+
+    document.getElementById('flipBtn').onclick = () => { reversed = !reversed; };
+
+    const COLOR_MAP = {
+      black:  { digit: 0, mult: 1,        tol: null,    hex: '#111' },
+      brown:  { digit: 1, mult: 10,       tol: '±1%',   hex: '#6d4c41' },
+      red:    { digit: 2, mult: 100,      tol: '±2%',   hex: '#e53935' },
+      orange: { digit: 3, mult: 1e3,      tol: null,    hex: '#fb8c00' },
+      yellow: { digit: 4, mult: 1e4,      tol: null,    hex: '#fdd835' },
+      green:  { digit: 5, mult: 1e5,      tol: '±0.5%', hex: '#43a047' },
+      blue:   { digit: 6, mult: 1e6,      tol: '±0.25%',hex: '#1e88e5' },
+      violet: { digit: 7, mult: 1e7,      tol: '±0.1%', hex: '#8e24aa' },
+      grey:   { digit: 8, mult: 1e8,      tol: '±0.05%',hex: '#757575' },
+      white:  { digit: 9, mult: 1e9,      tol: null,    hex: '#fafafa' },
+      gold:   { digit: -1,mult: 0.1,      tol: '±5%',   hex: '#d4af37' },
+      silver: { digit: -1,mult: 0.01,     tol: '±10%',  hex: '#bdbdbd' }
+    };
+
+    async function startCamera() {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } }
+      });
+      video.srcObject = stream;
+      video.onloadedmetadata = () => requestAnimationFrame(scanFrame);
+    }
+
+    function rgbToHsv(r, g, b) {
+      r /= 255; g /= 255; b /= 255;
+      const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+      let h = 0, s = max === 0 ? 0 : d / max, v = max;
+      if (d !== 0) {
+        if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+        else if (max === g) h = ((b - r) / d + 2) / 6;
+        else h = ((r - g) / d + 4) / 6;
+      }
+      return [h * 360, s * 100, v * 100];
+    }
+
+    function classifyPixel(r, g, b) {
+      const [h, s, v] = rgbToHsv(r, g, b);
+      // Filter out typical tan/blue resistor body backgrounds
+      if (v < 22) return 'black';
+      if (s < 18 && v > 80) return 'white';
+      if (s < 18 && v >= 45) return 'grey';
+      if (s < 25 && v >= 22 && v < 45) return 'brown';
+
+      if ((h <= 12 || h >= 345) && s > 45 && v > 30) return 'red';
+      if (h > 12 && h <= 28 && s > 50 && v > 45) return 'orange';
+      if (h > 28 && h <= 46 && s > 35 && v > 40 && v < 75) return 'gold';
+      if (h > 46 && h <= 65 && s > 45 && v > 65) return 'yellow';
+      if (h > 75 && h <= 160 && s > 35 && v > 25) return 'green';
+      if (h > 180 && h <= 250 && s > 40 && v > 25) return 'blue';
+      if (h > 255 && h <= 325 && s > 30 && v > 25) return 'violet';
+      if (h > 10 && h <= 35 && s >= 25 && s <= 65 && v <= 45) return 'brown';
+      return null; // Resistor body or background
+    }
+
+    function formatOhms(ohms) {
+      if (ohms >= 1e6) return (ohms / 1e6).toFixed(2).replace(/\.00$/, '') + ' MΩ';
+      if (ohms >= 1e3) return (ohms / 1e3).toFixed(2).replace(/\.00$/, '') + ' kΩ';
+      return ohms.toFixed(2).replace(/\.00$/, '') + ' Ω';
+    }
+
+    function scanFrame() {
+      if (video.readyState === video.HAVE_ENOUGH_DATA) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+        const startX = Math.floor(canvas.width * 0.15);
+        const endX = Math.floor(canvas.width * 0.85);
+        const y = Math.floor(canvas.height * 0.5);
+        const width = endX - startX;
+
+        // Average a 5-pixel vertical strip to reduce camera noise
+        const imgData = ctx.getImageData(startX, y - 2, width, 5).data;
+        const detected = [];
+        let lastColor = null, runLength = 0;
+
+        for (let x = 0; x < width; x++) {
+          let r = 0, g = 0, b = 0;
+          for (let row = 0; row < 5; row++) {
+            const idx = (row * width + x) * 4;
+            r += imgData[idx]; g += imgData[idx + 1]; b += imgData[idx + 2];
+          }
+          const color = classifyPixel(r / 5, g / 5, b / 5);
+          if (color && color === lastColor) {
+            runLength++;
+          } else {
+            if (lastColor && runLength >= Math.max(4, width * 0.015)) {
+              detected.push(lastColor);
+            }
+            lastColor = color;
+            runLength = 1;
+          }
+        }
+
+        if (detected.length >= 3 && detected.length <= 5) {
+          const bands = reversed ? [...detected].reverse() : detected;
+          updateUI(bands);
+        }
+      }
+      requestAnimationFrame(scanFrame);
+    }
+
+    function updateUI(bands) {
+      bandsEl.innerHTML = bands.map(b =>
+        `<span class="band-chip" style="border-bottom: 3px solid ${COLOR_MAP[b].hex}">${b}</span>`
+      ).join('');
+
+      if (bands.length >= 4) {
+        const d1 = COLOR_MAP[bands[0]].digit;
+        const d2 = COLOR_MAP[bands[1]].digit;
+        const mult = COLOR_MAP[bands[2]].mult;
+        const tol = COLOR_MAP[bands[3]].tol || '';
+        if (d1 >= 0 && d2 >= 0) {
+          const value = (d1 * 10 + d2) * mult;
+          resistanceEl.textContent = `${formatOhms(value)} ${tol}`;
+        }
+      }
+    }
+
+    startCamera().catch(err => {
+      resistanceEl.textContent = 'Camera access denied or unavailable.';
+    });
+  </script>
+</body>
+</html>
